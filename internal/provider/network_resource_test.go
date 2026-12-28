@@ -128,3 +128,35 @@ func Test_networkResourceAPIToTerraform(t *testing.T) {
 		}
 	}
 }
+
+func Test_networkResourceAPIToTerraform_NoGroupMemberships(t *testing.T) {
+	empty := types.SetValueMust(types.StringType, []attr.Value{})
+	null := types.SetNull(types.StringType)
+	cases := []struct {
+		name     string
+		prior    types.Set
+		expected types.Set
+	}{
+		{"explicit empty in plan or state", empty, empty},
+		{"null", null, null},
+		{"unknown", types.SetUnknown(types.StringType), null},
+		{"removed on server", types.SetValueMust(types.StringType, []attr.Value{types.StringValue("g1")}), null},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			for _, groups := range [][]api.GroupMinimum{nil, {}} {
+				resource := &api.NetworkResource{Groups: groups}
+				out := NetworkResourceModel{Groups: c.prior}
+				outDiag := networkResourceAPIToTerraform(context.Background(), resource, &out)
+				if outDiag.HasError() {
+					t.Fatalf("Expected no error diagnostics, found %d errors", outDiag.ErrorsCount())
+				}
+
+				if !out.Groups.Equal(c.expected) {
+					t.Fatalf("API groups %#v: expected %#v, found %#v", groups, c.expected, out.Groups)
+				}
+			}
+		})
+	}
+}

@@ -127,6 +127,37 @@ func Test_NetworkResource_NoGroups(t *testing.T) {
 	rName := "nre" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_network_resource." + rName
 	var createdID string
+	groupID := e2eGroupNotAllID()
+	renamed := rName + "Updated"
+	checkResource := func(name string, groups ...string) resource.TestCheckFunc {
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(rNameFull, "name", name),
+			func(s *terraform.State) error {
+				id := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
+				if id != createdID {
+					return fmt.Errorf("network resource ID changed from %s to %s", createdID, id)
+				}
+				nre, err := testClient().Networks.Resources(e2eNetworkID()).Get(context.Background(), id)
+				if err != nil {
+					return err
+				}
+				if nre.Name != name {
+					return fmt.Errorf("expected name %q on management server, got %q", name, nre.Name)
+				}
+				if !sameIDSet(nre.Groups, groups...) {
+					return fmt.Errorf("expected groups %v on management server, got %#v", groups, nre.Groups)
+				}
+				return nil
+			},
+		)
+	}
+	checkWithGroup := func(name string) resource.TestCheckFunc {
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(rNameFull, "groups.#", "1"),
+			resource.TestCheckResourceAttr(rNameFull, "groups.0", groupID),
+			checkResource(name, groupID),
+		)
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -140,19 +171,7 @@ func Test_NetworkResource_NoGroups(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
-					func(s *terraform.State) error {
-						nreID := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
-						nre, err := testClient().Networks.Resources(e2eNetworkID()).Get(context.Background(), nreID)
-						if err != nil {
-							return err
-						}
-
-						if len(nre.Groups) != 0 {
-							return fmt.Errorf("NetworkResource Groups mismatch, expected none, found %#v on management server", nre.Groups)
-						}
-
-						return nil
-					},
+					checkResource(rName),
 				),
 			},
 			{
@@ -163,22 +182,20 @@ func Test_NetworkResource_NoGroups(t *testing.T) {
 			},
 			{
 				ResourceName: rName,
-				Config:       testNetworkResourceResource(rName, e2eNetworkID(), `10.90.0.0/24`, fmt.Sprintf("[%q]", e2eGroupNotAllID()), rName),
+				Config:       testNetworkResourceResource(rName, e2eNetworkID(), `10.90.0.0/24`, fmt.Sprintf("[%q]", groupID), rName),
+				Check:        checkWithGroup(rName),
+			},
+			{
+				ResourceName: rName,
+				Config:       testNetworkResourceResourceNoGroups(rName, e2eNetworkID(), `10.90.0.0/24`, renamed),
+				Check:        checkWithGroup(renamed),
+			},
+			{
+				ResourceName: rName,
+				Config:       testNetworkResourceResource(rName, e2eNetworkID(), `10.90.0.0/24`, "[]", renamed),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(rNameFull, "groups.#", "1"),
-					func(s *terraform.State) error {
-						nreID := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
-						nre, err := testClient().Networks.Resources(e2eNetworkID()).Get(context.Background(), nreID)
-						if err != nil {
-							return err
-						}
-
-						if !sameIDSet(nre.Groups, e2eGroupNotAllID()) {
-							return fmt.Errorf("NetworkResource Groups mismatch, expected [%s], found %#v on management server", e2eGroupNotAllID(), nre.Groups)
-						}
-
-						return nil
-					},
+					resource.TestCheckResourceAttr(rNameFull, "groups.#", "0"),
+					checkResource(renamed),
 				),
 			},
 		},

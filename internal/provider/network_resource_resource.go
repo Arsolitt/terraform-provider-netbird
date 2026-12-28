@@ -16,10 +16,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -93,10 +95,11 @@ func (r *NetworkResource) Schema(ctx context.Context, req resource.SchemaRequest
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "Group IDs containing the resource. Omit to keep policy-driven distribution (no groups attached).",
+				MarkdownDescription: "Group IDs containing the resource. Omit to create without groups and keep existing memberships on update. Set `groups = []` to remove all memberships.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
+				PlanModifiers:       []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
 				Validators:          []validator.Set{setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 		},
@@ -132,7 +135,10 @@ func networkResourceAPIToTerraform(ctx context.Context, networkResource *api.Net
 	data.Address = types.StringValue(networkResource.Address)
 	data.Enabled = types.BoolValue(networkResource.Enabled)
 	if len(networkResource.Groups) == 0 {
-		data.Groups = types.SetNull(types.StringType)
+		// Terraform distinguishes an explicit empty set from an omitted attribute.
+		if data.Groups.IsNull() || data.Groups.IsUnknown() || data.Groups.Length(basetypes.CollectionLengthOptions{}) > 0 {
+			data.Groups = types.SetNull(types.StringType)
+		}
 		return ret
 	}
 	groups := make([]string, len(networkResource.Groups))

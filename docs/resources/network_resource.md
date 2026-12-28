@@ -45,7 +45,7 @@ resource "netbird_network_resource" "example" {
 
 - `description` (String) NetworkResource Description
 - `enabled` (Boolean) NetworkResource status
-- `groups` (Set of String) Group IDs containing the resource. Omit to keep policy-driven distribution (no groups attached).
+- `groups` (Set of String) Group IDs containing the resource. Omit to create without groups and keep existing memberships on update. Set `groups = []` to remove all memberships.
 
 ### Read-Only
 
