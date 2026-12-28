@@ -164,7 +164,7 @@ func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel
 	for i, v := range group.Peers {
 		peers[i] = v.Id
 	}
-	peersList, diags := types.ListValueFrom(ctx, types.StringType, peers)
+	peersList, diags := sortedStringList(ctx, data.Peers, peers)
 	ret.Append(diags...)
 	data.Peers = peersList
 
@@ -177,31 +177,28 @@ func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel
 	}
 	resourcesList, diags := types.ListValueFrom(ctx, GroupResourceModel{}.TFType(), resources)
 	ret.Append(diags...)
-	data.Resources = resourcesList
+	if ret.HasError() {
+		return ret
+	}
+	data.Resources, diags = sortedList(ctx, data.Resources, resourcesList)
+	ret.Append(diags...)
 	return ret
 }
 
-// groupResourcesTerraformToAPI converts the resources attribute into the API
-// request shape, pairing every entry's id with its type. A null, unknown or
-// empty list yields nil, which leaves the field out of the request; management
-// stores that as an empty set, so it applies its default on create and clears
-// the group's resources on update. An unset Optional+Computed attribute is
-// unknown in the plan, and treating that as a reason to fail would reject every
-// group that never mentions resources — the refreshed state carries the
-// server's own pairs back, so an untouched group round-trips them.
-func groupResourcesTerraformToAPI(ctx context.Context, list types.List) (*[]api.Resource, diag.Diagnostics) {
+// Management treats omission as a clear on update. With no planned value, resend
+// the live pairs on update and let management choose the default on create.
+func groupResourcesTerraformToAPI(ctx context.Context, list types.List, current []api.Resource) (*[]api.Resource, diag.Diagnostics) {
 	if list.IsNull() || list.IsUnknown() {
-		return nil, nil
+		if current == nil {
+			return nil, nil
+		}
+		return &current, nil
 	}
 
 	var resources []GroupResourceModel
 	diags := list.ElementsAs(ctx, &resources, false)
 	if diags.HasError() {
 		return nil, diags
-	}
-
-	if len(resources) == 0 {
-		return nil, nil
 	}
 
 	apiResources := make([]api.Resource, len(resources))
@@ -241,7 +238,7 @@ func (r *Group) Create(ctx context.Context, req resource.CreateRequest, resp *re
 		return
 	}
 
-	resources, diags := groupResourcesTerraformToAPI(ctx, data.Resources)
+	resources, diags := groupResourcesTerraformToAPI(ctx, data.Resources, nil)
 	resp.Diagnostics.Append(diags...)
 
 	if resp.Diagnostics.HasError() {
@@ -317,7 +314,16 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 		return
 	}
 
-	resources, diags := groupResourcesTerraformToAPI(ctx, data.Resources)
+	var current []api.Resource
+	if data.Resources.IsNull() || data.Resources.IsUnknown() {
+		group, err := r.client.Groups.Get(ctx, data.Id.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError("Error getting Group", err.Error())
+			return
+		}
+		current = group.Resources
+	}
+	resources, diags := groupResourcesTerraformToAPI(ctx, data.Resources, current)
 	resp.Diagnostics.Append(diags...)
 
 	if resp.Diagnostics.HasError() {

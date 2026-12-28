@@ -196,17 +196,53 @@ func Test_groupRequestIssued(t *testing.T) {
 	})
 }
 
-// Test_groupResourcesTerraformToAPI pins the request mapping of the resources
-// attribute. Every entry has to reach the API as an id/type pair, while the
-// unset states have to leave the field out of the request: an Optional+Computed
-// attribute the configuration does not mention is unknown in the plan, and
-// management reads an omitted field as an empty set (the default on create, a
-// clear on update). The refreshed state carries the server's own pairs, so an
-// untouched group round-trips them.
+func Test_groupAPIToTerraform_resourceOrder(t *testing.T) {
+	resourceType := GroupResourceModel{}.TFType()
+	pair := func(id, kind string) attr.Value {
+		return types.ObjectValueMust(resourceType.AttrTypes, map[string]attr.Value{
+			"id":   types.StringValue(id),
+			"type": types.StringValue(kind),
+		})
+	}
+	group := &api.Group{Resources: []api.Resource{
+		{Id: "b", Type: api.ResourceTypeDomain},
+		{Id: "c", Type: api.ResourceTypePeer},
+		{Id: "a", Type: api.ResourceTypeSubnet},
+	}}
+	a, b, c := pair("a", "subnet"), pair("b", "domain"), pair("c", "peer")
+	sorted := types.ListValueMust(resourceType, []attr.Value{a, b, c})
+	configured := types.ListValueMust(resourceType, []attr.Value{c, b, a})
+	for _, tc := range []struct {
+		name  string
+		prior types.List
+		want  types.List
+	}{
+		{"import", types.ListNull(resourceType), sorted},
+		{"unknown", types.ListUnknown(resourceType), sorted},
+		{"configured", configured, configured},
+		{"type drift", types.ListValueMust(resourceType, []attr.Value{c, pair("b", "host"), a}), sorted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := GroupModel{Resources: tc.prior}
+			if d := groupAPIToTerraform(context.Background(), group, &data); d.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", d)
+			}
+			if !data.Resources.Equal(tc.want) {
+				t.Errorf("resources = %s, want %s", data.Resources, tc.want)
+			}
+		})
+	}
+}
+
 func Test_groupResourcesTerraformToAPI(t *testing.T) {
+	attached := []api.Resource{
+		{Id: "domain-1", Type: api.ResourceTypeDomain},
+		{Id: "host-1", Type: api.ResourceTypeHost},
+	}
 	cases := []struct {
 		name     string
 		list     types.List
+		current  []api.Resource
 		expected *[]api.Resource
 	}{
 		{
@@ -218,11 +254,26 @@ func Test_groupResourcesTerraformToAPI(t *testing.T) {
 			list: types.ListUnknown(GroupResourceModel{}.TFType()),
 		},
 		{
-			name: "empty",
-			list: types.ListValueMust(GroupResourceModel{}.TFType(), []attr.Value{}),
+			name:     "null preserves attachments",
+			list:     types.ListNull(GroupResourceModel{}.TFType()),
+			current:  attached,
+			expected: &attached,
 		},
 		{
-			name: "entries",
+			name:     "unknown preserves attachments",
+			list:     types.ListUnknown(GroupResourceModel{}.TFType()),
+			current:  attached,
+			expected: &attached,
+		},
+		{
+			name:     "empty clears attachments",
+			list:     types.ListValueMust(GroupResourceModel{}.TFType(), []attr.Value{}),
+			current:  attached,
+			expected: &[]api.Resource{},
+		},
+		{
+			name:    "entries replace attachments",
+			current: attached,
 			list: types.ListValueMust(GroupResourceModel{}.TFType(), []attr.Value{
 				types.ObjectValueMust(GroupResourceModel{}.TFType().AttrTypes, map[string]attr.Value{
 					"id":   types.StringValue("peer-1"),
@@ -242,7 +293,7 @@ func Test_groupResourcesTerraformToAPI(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, diags := groupResourcesTerraformToAPI(context.Background(), c.list)
+			got, diags := groupResourcesTerraformToAPI(context.Background(), c.list, c.current)
 			if diags.HasError() {
 				t.Fatalf("Expected no error diagnostics, found %d errors", diags.ErrorsCount())
 			}

@@ -119,6 +119,211 @@ func Test_Group_Update(t *testing.T) {
 	})
 }
 
+// A group gets resources from netbird_network_resource.groups, so any later change
+// to that group has to round-trip them. They must survive the update, not just
+// stop it from erroring.
+func Test_Group_Update_KeepsAttachedResources(t *testing.T) {
+	testE2E(t)
+	rName := "g" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_group." + rName
+	renamed := rName + "renamed"
+	// Resolved up front: a fixture helper failing inside a Check would abort mid-apply.
+	peerID := testPeerID(t, "peer1")
+	withPeer := fmt.Sprintf("[%q]", peerID)
+	var createdID string
+
+	config := func(name, peers string) string {
+		return fmt.Sprintf(`resource "netbird_group" "%[1]s" {
+	name  = "%[2]s"
+	peers = %[4]s
+
+	lifecycle {
+		ignore_changes = [resources]
+	}
+}
+
+resource "netbird_network_resource" "%[1]s" {
+	network_id = %[3]q
+	name       = "%[1]s"
+	address    = "example.com"
+	groups     = [netbird_group.%[1]s.id]
+}`, rName, name, e2eNetworkID(), peers)
+	}
+
+	checkServer := func(name string, peers int) resource.TestCheckFunc {
+		return func(s *terraform.State) error {
+			gID := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
+			group, err := testClient().Groups.Get(context.Background(), gID)
+			if err != nil {
+				return err
+			}
+			if group.Name != name {
+				return fmt.Errorf("group name mismatch, expected %s, found %s on management server", name, group.Name)
+			}
+			if len(group.Resources) != 1 {
+				return fmt.Errorf("expected 1 attached resource on management server, found %d", len(group.Resources))
+			}
+			netResourceID := s.RootModule().Resources["netbird_network_resource."+rName].Primary.Attributes["id"]
+			if group.Resources[0].Id != netResourceID || group.Resources[0].Type != api.ResourceTypeDomain {
+				return fmt.Errorf("expected domain %s on management server, found %+v", netResourceID, group.Resources[0])
+			}
+			if len(group.Peers) != peers {
+				return fmt.Errorf("expected %d peers on management server, found %d", peers, len(group.Peers))
+			}
+			return nil
+		}
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Groups.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(rName, `[]`),
+				Check:  testRecordID(rNameFull, &createdID),
+			},
+			{
+				// The first apply attaches the resource after the group exists, so
+				// only a refresh shows it on the group.
+				Config: config(rName, `[]`),
+				Check:  checkServer(rName, 0),
+			},
+			{
+				Config: config(renamed, `[]`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "name", renamed),
+					resource.TestCheckResourceAttr(rNameFull, "resources.#", "1"),
+					resource.TestCheckResourceAttrPair(rNameFull, "resources.0.id", "netbird_network_resource."+rName, "id"),
+					resource.TestCheckResourceAttr(rNameFull, "resources.0.type", "domain"),
+					checkServer(renamed, 0),
+				),
+			},
+			{
+				Config: config(renamed, withPeer),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "peers.#", "1"),
+					resource.TestCheckResourceAttr(rNameFull, "resources.#", "1"),
+					resource.TestCheckResourceAttrPair(rNameFull, "resources.0.id", "netbird_network_resource."+rName, "id"),
+					resource.TestCheckResourceAttr(rNameFull, "resources.0.type", "domain"),
+					checkServer(renamed, 1),
+				),
+			},
+			{
+				Config: config(renamed, `[]`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "peers.#", "0"),
+					resource.TestCheckResourceAttr(rNameFull, "resources.#", "1"),
+					resource.TestCheckResourceAttrPair(rNameFull, "resources.0.id", "netbird_network_resource."+rName, "id"),
+					resource.TestCheckResourceAttr(rNameFull, "resources.0.type", "domain"),
+					checkServer(renamed, 0),
+				),
+			},
+			{
+				ResourceName:      rNameFull,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+// Attach the network resources to a separate group to avoid a dependency cycle
+// when configuring their IDs on the group under test.
+func Test_Group_ConfiguredResources(t *testing.T) {
+	testE2E(t)
+	rName := "g" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_group." + rName
+	resA := "netbird_network_resource." + rName + "_a"
+	resB := "netbird_network_resource." + rName + "_b"
+	var createdID string
+
+	config := func(resources string) string {
+		return fmt.Sprintf(`resource "netbird_group" "%[1]s_anchor" {
+	name = "%[1]s_anchor"
+}
+
+resource "netbird_network_resource" "%[1]s_a" {
+	network_id = %[2]q
+	name       = "%[1]s_a"
+	address    = "a.example.com"
+	groups     = [netbird_group.%[1]s_anchor.id]
+
+	# Attaching from the group also adds the group here.
+	lifecycle {
+		ignore_changes = [groups]
+	}
+}
+
+resource "netbird_network_resource" "%[1]s_b" {
+	network_id = %[2]q
+	name       = "%[1]s_b"
+	address    = "192.0.2.0/24"
+	groups     = [netbird_group.%[1]s_anchor.id]
+
+	lifecycle {
+		ignore_changes = [groups]
+	}
+}
+
+resource "netbird_group" "%[1]s" {
+	name      = "%[1]s"
+	resources = %[3]s
+}`, rName, e2eNetworkID(), resources)
+	}
+
+	checkServer := func(name, kind string) resource.TestCheckFunc {
+		return func(s *terraform.State) error {
+			id := s.RootModule().Resources[name].Primary.Attributes["id"]
+			return groupResourcesOnServer(t, rNameFull, []resourcePair{{id: id, kind: kind}})(s)
+		}
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Groups.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(fmt.Sprintf(`[{ id = %s.id, type = "domain" }]`, resA)),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "resources.#", "1"),
+					resource.TestCheckResourceAttrPair(rNameFull, "resources.0.id", resA, "id"),
+					resource.TestCheckResourceAttr(rNameFull, "resources.0.type", "domain"),
+					checkServer(resA, "domain"),
+				),
+			},
+			{
+				Config: config(fmt.Sprintf(`[{ id = %s.id, type = "subnet" }]`, resB)),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "resources.#", "1"),
+					resource.TestCheckResourceAttrPair(rNameFull, "resources.0.id", resB, "id"),
+					resource.TestCheckResourceAttr(rNameFull, "resources.0.type", "subnet"),
+					checkServer(resB, "subnet"),
+				),
+			},
+			{
+				Config: config(`[]`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "resources.#", "0"),
+					groupResourcesOnServer(t, rNameFull, nil),
+				),
+			},
+			{
+				ResourceName:      rNameFull,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
 func testGroupResource(rName, peers string) string {
 	return fmt.Sprintf(`resource "netbird_group" "%s" {
 	name = "%s"
@@ -245,11 +450,9 @@ type resourcePair struct {
 }
 
 // Test_Group_Resources covers resources as a list of id/type pairs. Every kind
-// the enum allows is set at once first, then two pairs are dropped and the rest
-// reordered, because a mapping that merged instead of replacing, or sorted the
-// list, would pass a test that never changed the set. State checks pin the order
-// the provider read back; the comparison against management is a set one, since
-// the API does not promise an order.
+// the enum allows is set at once first, then two pairs are kept in descending
+// ID order. Only the resource has a configured order; imports and data sources
+// should return the same pairs in ascending order.
 func Test_Group_Resources(t *testing.T) {
 	testE2E(t)
 	rName := "g" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -265,7 +468,9 @@ func Test_Group_Resources(t *testing.T) {
 	host := resourcePair{id: e2eResourceHostID(), kind: "host"}
 
 	all := []resourcePair{peer, domain, subnet, host}
-	kept := []resourcePair{subnet, peer}
+	sorted := []resourcePair{subnet, peer}
+	slices.SortFunc(sorted, func(a, b resourcePair) int { return strings.Compare(a.id, b.id) })
+	kept := []resourcePair{sorted[1], sorted[0]}
 
 	var createdID string
 	resource.Test(t, resource.TestCase{
@@ -294,13 +499,22 @@ func Test_Group_Resources(t *testing.T) {
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
 					checkResourcesInOrder(rNameFull, kept),
 					groupResourcesOnServer(t, rNameFull, kept),
-					checkResourcesInOrder(dsNameFull, kept),
+					checkResourcesInOrder(dsNameFull, sorted),
 				),
 			},
 			{
-				ResourceName:      rNameFull,
-				ImportState:       true,
-				ImportStateVerify: true,
+				ResourceName: rNameFull,
+				ImportState:  true,
+				ImportStateCheck: testImportedAttrs(&createdID, map[string]string{
+					"name":             rName,
+					"issued":           "api",
+					"peers.#":          "0",
+					"resources.#":      "2",
+					"resources.0.id":   sorted[0].id,
+					"resources.0.type": sorted[0].kind,
+					"resources.1.id":   sorted[1].id,
+					"resources.1.type": sorted[1].kind,
+				}),
 			},
 			{
 				// Idempotency: the refreshed state holds exactly the pairs the
@@ -358,8 +572,7 @@ data "netbird_group" "%[1]s" {
 }
 
 // checkResourcesInOrder asserts the state's resources attribute holds exactly
-// the pairs given, in the order given. The provider reads the list back from the
-// API, so the order under test is management's echo of the request.
+// the pairs given, in the order given.
 func checkResourcesInOrder(address string, pairs []resourcePair) resource.TestCheckFunc {
 	checks := []resource.TestCheckFunc{
 		resource.TestCheckResourceAttr(address, "resources.#", strconv.Itoa(len(pairs))),
@@ -412,9 +625,6 @@ func groupResourcesOnServer(t *testing.T, address string, want []resourcePair) r
 				pairStrings(gotSet), pairStrings(wantSet))
 		}
 		if !slices.Equal(gotOrder, wantOrder) {
-			// Order is not part of the API contract, so this is a note rather
-			// than a failure; it is here because a silent reorder would make the
-			// state-order checks above look like a provider bug.
 			t.Logf("management returned the group resources in %v, configuration set %v", gotOrder, wantOrder)
 		}
 		return nil

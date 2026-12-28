@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -27,77 +26,42 @@ const testProxyAddress = "acc.test.invalid"
 // endpoint it allocates is visibly beneath a different address.
 const movedProxyAddress = "moved.acc.test.invalid"
 
-// routeMissing reports whether an error is the management server answering that
-// it does not serve an endpoint at all.
-//
-// A 404 arrives in two shapes. A handler's 404 carries a JSON body and reaches
-// the caller as a typed error; the router's carries plain text, which the REST
-// client cannot unmarshal, so it surfaces as a parse failure naming the status
-// instead. Only the second shape means the route is absent, but matching both is
-// harmless here: no endpoint this file calls answers a typed 404.
-func routeMissing(err error) bool {
-	if err == nil {
-		return false
-	}
-	return netbird.IsNotFound(err) || strings.Contains(err.Error(), "error code 404")
-}
-
-// testRequireGatewayBootstrap skips when the server does not serve the gateway
-// bootstrap endpoint, which a server predating it does not.
-//
-// The probe is a create with neither address: a server serving the route rejects
-// it with a typed 422 for the missing address, one that does not answers the
-// router's 404. Nothing is created either way, so this leaves the account alone.
-func testRequireGatewayBootstrap(t *testing.T) {
-	t.Helper()
-	_, err := testAgentNetworkClient().CreateSettings(context.Background(), api.AgentNetworkSettingsCreateRequest{})
-	if routeMissing(err) {
-		t.Skip("management server predates the Agent Network gateway bootstrap API")
-	}
-}
-
 // testBootstrapGateway makes sure the account has a gateway, which providers no
 // longer create as a side effect: bootstrapping is a settings create of its own.
 // Idempotent, so every test that needs an endpoint can call it.
-func testBootstrapGateway(t *testing.T) {
+func testBootstrapGateway(t *testing.T) *api.AgentNetworkSettings {
 	t.Helper()
 	c := testAgentNetworkClient()
-	if s, err := c.GetSettings(context.Background()); err == nil && s.Endpoint != "" {
-		return
+	s, err := c.GetSettings(context.Background())
+	if err != nil {
+		t.Fatalf("read agent network settings: %v", err)
 	}
-	_, err := c.CreateSettings(context.Background(), api.AgentNetworkSettingsCreateRequest{
+	if s.Endpoint != "" {
+		return s
+	}
+	s, err = c.CreateSettings(context.Background(), api.AgentNetworkSettingsCreateRequest{
 		ProxyAddress: valPtr(testProxyAddress),
 	})
-	if routeMissing(err) {
-		t.Skip("management server predates the Agent Network gateway bootstrap API")
-	}
 	if err != nil {
 		t.Fatalf("bootstrap the agent network gateway: %v", err)
 	}
+	return s
 }
 
 // testReleaseGateway takes the account back to having no gateway, so a bootstrap
-// test exercises the create path whatever ran before it. Releasing is refused
-// while providers still route through the gateway; a test that finds the account
-// in that state has nothing it can do, so it skips.
+// test exercises the create path whatever ran before it.
 func testReleaseGateway(t *testing.T) {
 	t.Helper()
 	c := testAgentNetworkClient()
 	s, err := c.GetSettings(context.Background())
 	if err != nil {
-		if netbird.IsNotFound(err) {
-			t.Skip("management server predates the agent-network settings defaults contract")
-		}
 		t.Fatalf("read agent network settings: %v", err)
 	}
 	if s.Endpoint == "" {
 		return
 	}
 	if err := c.DeleteSettings(context.Background()); err != nil {
-		if routeMissing(err) {
-			t.Skip("management server predates the Agent Network gateway bootstrap API")
-		}
-		t.Skipf("the account's gateway cannot be released: %v", err)
+		t.Fatalf("release the agent network gateway: %v", err)
 	}
 }
 
@@ -109,22 +73,15 @@ func testGetProvider(id string) (*api.AgentNetworkProvider, error) {
 	return testAgentNetworkClient().GetProvider(context.Background(), id)
 }
 
-// The provider records here set skip_tls_verification, because netbird #7301
-// checks an agent-network provider's upstream URL and credential against the
-// vendor's model listing whenever the record is saved. These tests use a
-// throwaway key, so without the flag every save is refused; the flag is the
-// server's documented escape hatch for an endpoint whose TLS setup the check
-// cannot speak for.
 func testAgentNetworkProviderResource(rName, name, extraValues, metadataDisabled string) string {
 	return fmt.Sprintf(`resource "netbird_agent_network_provider" "%s" {
-	provider_id           = "openai_api"
-	name                  = "%s"
-	upstream_url          = "https://api.openai.com"
-	api_key               = "sk-acc-test"
-	extra_values          = %s
-	metadata_disabled     = %s
-	skip_tls_verification = true
-}`, rName, name, extraValues, metadataDisabled)
+	provider_id       = "openai_api"
+	name              = "%s"
+	upstream_url      = "%s"
+	api_key           = "sk-acc-test"
+	extra_values      = %s
+	metadata_disabled = %s
+}`, rName, name, e2eUpstreamURL(), extraValues, metadataDisabled)
 }
 
 // testAgentNetworkGuardrailResource and testAgentNetworkPolicyResource are the
@@ -210,6 +167,188 @@ func Test_AgentNetworkProvider_Create(t *testing.T) {
 	})
 }
 
+// Per-model cache rates are optional: the OpenAI-shape cached_input_per_1k and
+// the Anthropic-shape cache_read_per_1k/cache_creation_per_1k. They must reach
+// the server as the configured value, not silently dropped or coerced to zero.
+func Test_AgentNetworkProvider_ModelsCacheRates(t *testing.T) {
+	testE2E(t)
+	rName := "anp" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_agent_network_provider." + rName
+	var createdID string
+
+	config := fmt.Sprintf(`resource "netbird_agent_network_provider" "%[1]s" {
+	provider_id  = "openai_api"
+	name         = "%[1]s"
+	upstream_url = %[2]q
+	api_key      = "sk-acc-test"
+
+	models = [
+		{
+			id                    = "gpt-4o-mini"
+			input_per_1k          = 0.00015
+			output_per_1k         = 0.0006
+			cached_input_per_1k   = 0.000075
+			cache_read_per_1k     = 0.0003
+			cache_creation_per_1k = 0.00375
+		},
+	]
+}`, rName, e2eUpstreamURL())
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &createdID),
+		Steps: []resource.TestStep{
+			{
+				ResourceName: rName,
+				Config:       config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "models.0.cached_input_per_1k", "0.000075"),
+					resource.TestCheckResourceAttr(rNameFull, "models.0.cache_read_per_1k", "0.0003"),
+					resource.TestCheckResourceAttr(rNameFull, "models.0.cache_creation_per_1k", "0.00375"),
+					func(s *terraform.State) error {
+						p, err := testGetProvider(s.RootModule().Resources[rNameFull].Primary.Attributes["id"])
+						if err != nil {
+							return err
+						}
+						if len(p.Models) != 1 {
+							return fmt.Errorf("expected 1 model, found %d", len(p.Models))
+						}
+						m := p.Models[0]
+						if m.CachedInputPer1k == nil || *m.CachedInputPer1k != 0.000075 {
+							return fmt.Errorf("cached_input_per_1k not persisted, found %v", m.CachedInputPer1k)
+						}
+						if m.CacheReadPer1k == nil || *m.CacheReadPer1k != 0.0003 {
+							return fmt.Errorf("cache_read_per_1k not persisted, found %v", m.CacheReadPer1k)
+						}
+						if m.CacheCreationPer1k == nil || *m.CacheCreationPer1k != 0.00375 {
+							return fmt.Errorf("cache_creation_per_1k not persisted, found %v", m.CacheCreationPer1k)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				ResourceName:            rNameFull,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"api_key"},
+			},
+		},
+	})
+}
+
+// When a models block omits the cache rates, they are plain Optional, so they
+// reach the API as null (absent) and the server stores them as absent. The
+// stored nil is what tells the server to inherit NetBird's default rate
+// instead of billing that bucket at the input rate.
+func Test_AgentNetworkProvider_ModelsOmittedCacheRatesStayAbsent(t *testing.T) {
+	testE2E(t)
+	rName := "anp" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_agent_network_provider." + rName
+	var createdID string
+
+	// Only the required per-1k input/output prices are set; none of the three
+	// cache rates appear in the config.
+	config := fmt.Sprintf(`resource "netbird_agent_network_provider" "%[1]s" {
+	provider_id  = "openai_api"
+	name         = "%[1]s"
+	upstream_url = %[2]q
+	api_key      = "sk-acc-test"
+
+	models = [
+		{
+			id            = "gpt-4o-mini"
+			input_per_1k  = 0.00015
+			output_per_1k = 0.0006
+		},
+	]
+}`, rName, e2eUpstreamURL())
+
+	checkOmittedRatesAbsent := func(s *terraform.State) error {
+		p, err := testGetProvider(s.RootModule().Resources[rNameFull].Primary.Attributes["id"])
+		if err != nil {
+			return err
+		}
+		if len(p.Models) != 1 {
+			return fmt.Errorf("expected 1 model, found %d", len(p.Models))
+		}
+		m := p.Models[0]
+		if m.CachedInputPer1k != nil {
+			return fmt.Errorf("cached_input_per_1k must stay absent on the server, found %v", *m.CachedInputPer1k)
+		}
+		if m.CacheReadPer1k != nil {
+			return fmt.Errorf("cache_read_per_1k must stay absent on the server, found %v", *m.CacheReadPer1k)
+		}
+		if m.CacheCreationPer1k != nil {
+			return fmt.Errorf("cache_creation_per_1k must stay absent on the server, found %v", *m.CacheCreationPer1k)
+		}
+		return nil
+	}
+
+	// A second step re-adds one cache rate to prove the attributes are writable
+	// once set (they are Optional, not read-only) and round-trip.
+	configWithRate := fmt.Sprintf(`resource "netbird_agent_network_provider" "%[1]s" {
+	provider_id  = "openai_api"
+	name         = "%[1]s"
+	upstream_url = %[2]q
+	api_key      = "sk-acc-test"
+
+	models = [
+		{
+			id                    = "gpt-4o-mini"
+			input_per_1k          = 0.00015
+			output_per_1k         = 0.0006
+			cached_input_per_1k   = 0.000075
+		},
+	]
+}`, rName, e2eUpstreamURL())
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &createdID),
+		Steps: []resource.TestStep{
+			{
+				ResourceName: rName,
+				Config:       config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					checkOmittedRatesAbsent,
+				),
+			},
+			{
+				ResourceName: rName,
+				Config:       configWithRate,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "models.0.cached_input_per_1k", "0.000075"),
+					func(s *terraform.State) error {
+						p, err := testGetProvider(s.RootModule().Resources[rNameFull].Primary.Attributes["id"])
+						if err != nil {
+							return err
+						}
+						if len(p.Models) != 1 {
+							return fmt.Errorf("expected 1 model, found %d", len(p.Models))
+						}
+						m := p.Models[0]
+						if m.CachedInputPer1k == nil || *m.CachedInputPer1k != 0.000075 {
+							return fmt.Errorf("cached_input_per_1k not persisted, found %v", m.CachedInputPer1k)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				ResourceName:            rNameFull,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"api_key"},
+			},
+		},
+	})
+}
+
 // The API rebuilds the provider row from the request on update, so any field the
 // provider omits is dropped. Changing only the name must not wipe extra_values
 // or reset metadata_disabled.
@@ -266,17 +405,13 @@ func Test_AgentNetworkProvider_ProviderIdUpdatesInPlace(t *testing.T) {
 	rNameFull := "netbird_agent_network_provider." + rName
 	var createdID string
 
-	config := func(providerID, upstream string) string {
-		// skip_tls_verification: netbird #7301 refuses to save a provider
-		// whose throwaway key the vendor rejects, and the flag is the escape
-		// hatch the server documents for exactly that check.
+	config := func(providerID string) string {
 		return fmt.Sprintf(`resource "netbird_agent_network_provider" "%s" {
-	provider_id           = "%s"
-	name                  = "%s"
-	upstream_url          = "%s"
-	api_key               = "sk-acc-test"
-	skip_tls_verification = true
-}`, rName, providerID, rName, upstream)
+	provider_id       = "%s"
+	name              = "%s"
+	upstream_url      = "%s"
+	api_key           = "sk-acc-test"
+}`, rName, providerID, rName, e2eUpstreamURL())
 	}
 
 	var firstID string
@@ -287,7 +422,7 @@ func Test_AgentNetworkProvider_ProviderIdUpdatesInPlace(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				ResourceName: rName,
-				Config:       config("openai_api", "https://api.openai.com"),
+				Config:       config("openai_api"),
 				Check: resource.ComposeAggregateTestCheckFunc(func(s *terraform.State) error {
 					firstID = s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
 					return nil
@@ -295,13 +430,25 @@ func Test_AgentNetworkProvider_ProviderIdUpdatesInPlace(t *testing.T) {
 			},
 			{
 				ResourceName: rName,
-				Config:       config("anthropic_api", "https://api.anthropic.com"),
+				Config:       config("anthropic_api"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttr(rNameFull, "provider_id", "anthropic_api"),
 					func(s *terraform.State) error {
 						if got := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]; got != firstID {
 							return fmt.Errorf("provider was replaced (id %s -> %s); provider_id should update in place", firstID, got)
+						}
+						return nil
+					},
+					func(s *terraform.State) error {
+						// The record step 1 created must now carry the new catalog
+						// entry, which is what updating in place means on the server.
+						p, err := testGetProvider(firstID)
+						if err != nil {
+							return err
+						}
+						if p.ProviderId != "anthropic_api" {
+							return fmt.Errorf("provider_id not persisted on the management server, found %q", p.ProviderId)
 						}
 						return nil
 					},
@@ -370,20 +517,16 @@ func Test_AgentNetworkPolicy_Create(t *testing.T) {
 	rNameFull := "netbird_agent_network_policy." + rName
 	var createdID string
 
-	// skip_tls_verification: netbird #7301 refuses to save a provider whose
-	// throwaway key the vendor rejects, and the flag is the escape hatch the
-	// server documents for exactly that check.
 	config := fmt.Sprintf(`
 resource "netbird_group" "%[1]s" {
 	name = "%[1]s-group"
 }
 
 resource "netbird_agent_network_provider" "%[1]s" {
-	provider_id           = "openai_api"
-	name                  = "%[1]s-provider"
-	upstream_url          = "https://api.openai.com"
-	api_key               = "sk-acc-test"
-	skip_tls_verification = true
+	provider_id       = "openai_api"
+	name              = "%[1]s-provider"
+	upstream_url      = %[2]q
+	api_key           = "sk-acc-test"
 }
 
 resource "netbird_agent_network_guardrail" "%[1]s" {
@@ -408,7 +551,7 @@ resource "netbird_agent_network_policy" "%[1]s" {
 		group_cap      = 1000000
 		window_seconds = 86400
 	}
-}`, rName)
+}`, rName, e2eUpstreamURL())
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -511,36 +654,30 @@ func Test_AgentNetworkSettings_AdoptsExistingValues(t *testing.T) {
 	// The provider depends on the settings, not the other way round: the server
 	// refuses to release a gateway while providers still route through it, so the
 	// gateway has to be created first and destroyed last.
-	//
-	// skip_tls_verification: netbird #7301 refuses to save a provider whose
-	// throwaway key the vendor rejects, and the flag is the escape hatch the
-	// server documents for exactly that check.
 	config := fmt.Sprintf(`
 resource "netbird_agent_network_settings" "%[1]s" {
 	access_log_retention_days = 45
 }
 
 resource "netbird_agent_network_provider" "%[1]s" {
-	provider_id           = "openai_api"
-	name                  = "%[1]s-provider"
-	upstream_url          = "https://api.openai.com"
-	api_key               = "sk-acc-test"
-	skip_tls_verification = true
-	depends_on            = [netbird_agent_network_settings.%[1]s]
-}`, rName)
+	provider_id       = "openai_api"
+	name              = "%[1]s-provider"
+	upstream_url      = %[2]q
+	api_key           = "sk-acc-test"
+	depends_on        = [netbird_agent_network_settings.%[1]s]
+}`, rName, e2eUpstreamURL())
 
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
 			testEnsureManagementRunning(t)
 			// The settings resource adopts an existing gateway rather than
 			// creating one, so the account needs to have been bootstrapped.
-			testBootstrapGateway(t)
+			cur := testBootstrapGateway(t)
 			// Normalize the singleton so the assertion does not depend on
 			// whatever a previous run left behind. The addresses are echoed
 			// because the update requires them unchanged.
-			c := testAgentNetworkClient()
-			if cur, err := c.GetSettings(context.Background()); err == nil && !cur.EnableLogCollection {
-				if _, err := c.UpdateSettings(context.Background(), api.AgentNetworkSettingsRequest{
+			if !cur.EnableLogCollection {
+				if _, err := testAgentNetworkClient().UpdateSettings(context.Background(), api.AgentNetworkSettingsRequest{
 					Endpoint:               cur.Endpoint,
 					ProxyAddress:           cur.ProxyAddress,
 					EnableLogCollection:    true,
@@ -599,7 +736,6 @@ resource "netbird_agent_network_settings" "%[1]s" {
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
 			testEnsureManagementRunning(t)
-			testRequireGatewayBootstrap(t)
 			testReleaseGateway(t)
 		},
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -700,7 +836,6 @@ resource "netbird_agent_network_settings" "%[1]s" {
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
 			testEnsureManagementRunning(t)
-			testRequireGatewayBootstrap(t)
 			testReleaseGateway(t)
 		},
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -809,7 +944,6 @@ func Test_AgentNetworkSettings_BootstrapDedicatedEndpoint(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
 			testEnsureManagementRunning(t)
-			testRequireGatewayBootstrap(t)
 			testReleaseGateway(t)
 		},
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -855,7 +989,6 @@ func Test_AgentNetworkSettings_BootstrapRequiresAnAddress(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
 			testEnsureManagementRunning(t)
-			testRequireGatewayBootstrap(t)
 			testReleaseGateway(t)
 		},
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
